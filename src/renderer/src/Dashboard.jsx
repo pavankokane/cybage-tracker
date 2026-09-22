@@ -246,7 +246,7 @@ export default function Dashboard() {
         }
       }
 
-      if (status.includes('holiday') || status.includes('leave')) {
+      if (status.includes('holiday') || status.includes('leave') || status.includes('awfh')) {
         dailyOffice += 8.0
       }
       let dailyTotal = dailyOffice + dailyWfh
@@ -255,6 +255,7 @@ export default function Dashboard() {
         let displayHours = appMode === 'wfo' ? hoursStr : `🏢 ${hoursStr}  |  🏠 ${wfhStr}`
         if (status.includes('holiday')) displayHours += ' (+8h Hol)'
         else if (status.includes('leave')) displayHours += ' (+8h Leave)'
+        else if (status.includes('awfh')) displayHours += ' (+8h AWFH)'
         
         dailyLogs.push({ date: dateStr, hours: displayHours + (dateStr === todayStr ? ' (Live)' : ''), status: row['Status'] || 'Regular' })
       }
