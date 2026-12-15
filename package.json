@@ -1,6 +1,6 @@
 {
   "name": "cybage-tracker",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Automatically tracks attendance and work hours by securely collecting swipe logs from the Cybage MIS portal and WFHactivity from ESPlus in a desktop application.",
   "main": "./out/main/index.js",
   "author": {
@@ -12,6 +12,11 @@
   "scripts": {
     "format": "prettier --write .",
     "lint": "eslint --cache .",
+    "dev:vite": "vite",
+    "build:vite": "vite build",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
     "start": "electron-vite preview",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
@@ -25,12 +30,15 @@
   "dependencies": {
     "@electron-toolkit/preload": "^3.0.2",
     "@electron-toolkit/utils": "^4.0.0",
+    "@tauri-apps/api": "^2.13.0",
     "electron-updater": "^6.3.9",
     "puppeteer-core": "^25.3.0"
   },
   "devDependencies": {
     "@electron-toolkit/eslint-config": "^2.1.0",
     "@electron-toolkit/eslint-config-prettier": "^3.0.0",
+    "@tailwindcss/vite": "^4.3.1",
+    "@tauri-apps/cli": "^2.13.1",
     "@vitejs/plugin-react": "^5.1.1",
     "electron": "^39.2.6",
     "electron-builder": "^26.0.12",
@@ -42,9 +50,8 @@
     "prettier": "^3.7.4",
     "react": "^19.2.1",
     "react-dom": "^19.2.1",
-    "vite": "^7.2.6",
-    "@tailwindcss/vite": "^4.3.1",
-    "tailwindcss": "^4.3.1"
+    "tailwindcss": "^4.3.1",
+    "vite": "^7.2.6"
   },
   "repository": {
     "type": "git",

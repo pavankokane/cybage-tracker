@@ -1,0 +1,23 @@
+[package]
+name = "cybage-tracker"
+version = "1.0.6"
+description = "Automatically tracks attendance and work hours by securely collecting swipe logs from the Cybage MIS portal in a desktop application."
+authors = ["Cybage Software Pvt Ltd"]
+edition = "2021"
+
+[lib]
+name = "cybage_tracker_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+chrono = "0.4"
+url = "2"
+chromiumoxide = { version = "0.7", features = ["tokio-runtime"], default-features = false }

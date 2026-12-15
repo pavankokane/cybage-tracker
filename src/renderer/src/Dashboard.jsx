@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 
 export default function Dashboard() {
   const [appMode, setAppMode] = useState(null)
@@ -145,7 +147,6 @@ export default function Dashboard() {
     const swipeTotalsByDateStr = {}
     const daysGroup = {}
     let isCurrentlyInToday = false
-    let isWfhToday = false
     let todayLiveSeconds = 0
 
     timetableData.forEach((log) => {
@@ -170,8 +171,6 @@ export default function Dashboard() {
           const logTime = parseCustomDateTime(log.Date, log.Time)
           const direction = String(log.Direction).trim().toLowerCase()
 
-          if (dStr === todayStr && machine.includes('wfh')) isWfhToday = true
-
           if (direction === 'entry') {
             currentInTime = logTime
           } else if (direction === 'exit' && currentInTime) {
@@ -182,7 +181,7 @@ export default function Dashboard() {
       })
 
       if (currentInTime) {
-        if (dStr === todayStr && !isWfhToday) {
+        if (dStr === todayStr) {
           isCurrentlyInToday = true
           const runningDiff = (new Date() - currentInTime) / 1000
           if (runningDiff > 0) totalSeconds += runningDiff
@@ -219,7 +218,6 @@ export default function Dashboard() {
       if (!row) return
       const dateStr = row['Date']
       let hoursStr = row['Actual Working Hours - Swipes (A)'] || '00:00'
-      let wfhStr = row['Actual Working Hours - WFH (B)'] || '00:00'
       const status = String(row['Status'] || '').toLowerCase()
       if (!dateStr || dateStr === 'N/A') return
 
@@ -229,18 +227,9 @@ export default function Dashboard() {
       processedDates.add(dateStr)
 
       let dailyOffice = parseHoursToFloat(hoursStr)
-      let dailyWfh = parseHoursToFloat(wfhStr)
 
       if (swipeTotalsByDateStr[dateStr] > 0) {
-        if (dateStr === todayStr) {
-          if (isWfhToday) {
-            dailyWfh = swipeTotalsByDateStr[dateStr]
-            wfhStr = formatHhmm(dailyWfh)
-          } else {
-            dailyOffice = swipeTotalsByDateStr[dateStr]
-            hoursStr = formatHhmm(dailyOffice)
-          }
-        } else if (dailyOffice === 0) {
+        if (dateStr === todayStr || dailyOffice === 0) {
           dailyOffice = swipeTotalsByDateStr[dateStr]
           hoursStr = formatHhmm(dailyOffice)
         }
@@ -249,10 +238,9 @@ export default function Dashboard() {
       if (status.includes('holiday') || status.includes('leave')) {
         dailyOffice += 8.0
       }
-      let dailyTotal = dailyOffice + dailyWfh
 
       if (dateParts[1] === currentMonth && dateParts[2] === currentYear) {
-        let displayHours = appMode === 'wfo' ? hoursStr : `🏢 ${hoursStr}  |  🏠 ${wfhStr}`
+        let displayHours = hoursStr
         if (status.includes('holiday')) displayHours += ' (+8h Hol)'
         else if (status.includes('leave')) displayHours += ' (+8h Leave)'
         
@@ -265,11 +253,9 @@ export default function Dashboard() {
       if (!isNaN(rowDate)) {
         const { weekStr, mondayRef } = getWeekRangeString(rowDate)
         if (!weeklyTotals[weekStr]) {
-          weeklyTotals[weekStr] = { office: 0, wfh: 0, total: 0, sortDate: mondayRef }
+          weeklyTotals[weekStr] = { office: 0, sortDate: mondayRef }
         }
         weeklyTotals[weekStr].office += dailyOffice
-        weeklyTotals[weekStr].wfh += dailyWfh
-        weeklyTotals[weekStr].total += dailyTotal
       }
     })
 
@@ -280,14 +266,8 @@ export default function Dashboard() {
         const isThisToday = missingDateStr === todayStr
 
         if (totalSecs > 0 || isThisToday) {
-          let dailyOffice = (isThisToday && isWfhToday) ? 0 : (totalSecs / 3600)
-          let dailyWfh = (isThisToday && isWfhToday) ? (totalSecs / 3600) : 0
-          const currentHoursFormatted = formatHhmm(totalSecs / 3600)
-
-          let displayHours = appMode === 'wfo'
-              ? currentHoursFormatted
-              : (isThisToday && isWfhToday) ? `🏢 00:00  |  🏠 ${currentHoursFormatted}` : `🏢 ${currentHoursFormatted}  |  🏠 00:00`
-              
+          const dailyOffice = totalSecs / 3600
+          const displayHours = formatHhmm(dailyOffice)
           const dateParts = missingDateStr.split('-')
           
           if (dateParts[1] === currentMonth && dateParts[2] === currentYear) {
@@ -304,11 +284,9 @@ export default function Dashboard() {
           if (!isNaN(rowDate)) {
             const { weekStr, mondayRef } = getWeekRangeString(rowDate)
             if (!weeklyTotals[weekStr]) {
-              weeklyTotals[weekStr] = { office: 0, wfh: 0, total: 0, sortDate: mondayRef }
+              weeklyTotals[weekStr] = { office: 0, sortDate: mondayRef }
             }
             weeklyTotals[weekStr].office += dailyOffice
-            weeklyTotals[weekStr].wfh += dailyWfh
-            weeklyTotals[weekStr].total += dailyOffice + dailyWfh
           }
         }
       }
@@ -318,9 +296,7 @@ export default function Dashboard() {
     let formattedExitTime = 'N/A'
     const targetSecondsToday = 8 * 3600 
 
-    if (isWfhToday && appMode === 'wfh') {
-      formattedExitTime = 'N/A (WFH)'
-    } else if (todayLiveSeconds >= targetSecondsToday) {
+    if (todayLiveSeconds >= targetSecondsToday) {
       formattedExitTime = '✅ Target Met'
     } else if (isCurrentlyInToday) {
       const remainingSeconds = targetSecondsToday - todayLiveSeconds
@@ -345,9 +321,8 @@ export default function Dashboard() {
 
     setMetrics({
       today: `${tHours.toString().padStart(2, '0')}h ${tMinutes.toString().padStart(2, '0')}m`,
-      status: isCurrentlyInToday ? 'IN' : isWfhToday ? 'WFH' : todayLiveSeconds > 0 ? 'OUT' : 'No Swipes',
+      status: isCurrentlyInToday ? 'IN' : todayLiveSeconds > 0 ? 'OUT' : 'No Swipes',
       rawSeconds: todayLiveSeconds,
-      isWfh: isWfhToday,
       exitTime: formattedExitTime
     })
 
@@ -362,17 +337,16 @@ export default function Dashboard() {
 
     setReports({ daily: dailyLogs, weekly: Object.keys(weeklyTotals).sort((a, b) => weeklyTotals[a].sortDate - weeklyTotals[b].sortDate).map((wk) => {
         let totals = weeklyTotals[wk]
-        let isWfoMode = appMode === 'wfo'
-        let rem = isWfoMode ? Math.max(0, 24 - totals.office) : Math.max(0, 40 - totals.total)
+        let rem = Math.max(0, 24 - totals.office)
         return {
           week: wk,
-          total: isWfoMode ? `${formatHhmm(totals.office)} / 24 hrs` : `🏢 ${formatHhmm(totals.office)} │ 🏠 ${formatHhmm(totals.wfh)} (Total: ${formatHhmm(totals.total)}/40)`,
+          total: `${formatHhmm(totals.office)} / 24 hrs`,
           remaining: rem > 0 ? `${formatHhmm(rem)} left` : '✅ Target Met'
         }
       })
     })
 
-  }, [attendanceData, timetableData, appMode])
+  }, [attendanceData, timetableData])
 
   useEffect(() => {
     if (timetableData.length === 0) return
@@ -383,13 +357,19 @@ export default function Dashboard() {
   }, [timetableData])
 
   useEffect(() => {
-    if (!appMode) return
-    window.electronAPI.getScraperData().then((data) => handleSyncUpdate(data))
-    const unsubscribe = window.electronAPI.onScraperUpdate((data) => handleSyncUpdate(data))
+    let unlisten = null
+    let cancelled = false
 
     function handleSyncUpdate(data) {
       if (!data) return
       setScraperState(data.scraper)
+      if (
+        data.scraper?.status === 'running' &&
+        Array.isArray(data.scraper?.logs) &&
+        data.scraper.logs.some((log) => log.includes('Session transferred'))
+      ) {
+        setAppMode((prev) => prev || 'wfo')
+      }
       if (data.scraper.status === 'success' && data.payload && data.payload.attendance_rows.length > 0) {
         localStorage.setItem('cybage_attendance', JSON.stringify(data.payload.attendance_rows))
         localStorage.setItem('cybage_timetable', JSON.stringify(data.payload.timetable_rows))
@@ -397,15 +377,30 @@ export default function Dashboard() {
         setTimetableData(data.payload.timetable_rows)
       }
     }
-    return () => unsubscribe()
-  }, [appMode])
+
+    invoke('get_scraper_data').then((data) => {
+      if (!cancelled) handleSyncUpdate(data)
+    })
+
+    listen('scraper-status-updated', (event) => {
+      if (!cancelled) handleSyncUpdate(event.payload)
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
+    })
+
+    return () => {
+      cancelled = true
+      if (unlisten) unlisten()
+    }
+  }, [])
 
   const handleHardRefresh = async () => {
     const user = localStorage.getItem('cybage_user')
     const pass = localStorage.getItem('cybage_pass')
     if (!user || !pass) { setShowAuthModal(true); return; }
     setScraperState({ status: 'running', logs: ['Dispatched browser refresh pipeline call...'] })
-    await window.electronAPI.triggerRefresh(appMode, { username: user, password: pass })
+    await invoke('trigger_refresh', { mode: appMode, credentials: { username: user, password: pass } })
   }
 
   const saveCredentials = () => {
@@ -415,15 +410,32 @@ export default function Dashboard() {
     setSavedUser(usernameInput)
     setShowAuthModal(false)
     setScraperState({ status: 'running', logs: ['Dispatched browser refresh pipeline call...'] })
-    window.electronAPI.triggerRefresh(appMode, { username: usernameInput, password: passwordInput })
+    invoke('trigger_refresh', { mode: appMode, credentials: { username: usernameInput, password: passwordInput } })
   }
 
-  const clearCredentials = () => {
+  const clearCredentials = async () => {
     localStorage.removeItem('cybage_user')
     localStorage.removeItem('cybage_pass')
+    localStorage.removeItem('cybage_attendance')
+    localStorage.removeItem('cybage_timetable')
     setSavedUser('')
     setUsernameInput('')
     setPasswordInput('')
+    setAttendanceData([])
+    setTimetableData([])
+    setScraperState({ status: 'idle', logs: [] })
+    setMetrics({
+      today: '00h 00m',
+      status: 'No Data',
+      rawSeconds: 0,
+      exitTime: 'N/A'
+    })
+    setReports({ daily: [], weekly: [] })
+    try {
+      await invoke('wipe_data')
+    } catch (e) {
+      console.error('Failed to wipe backend data:', e)
+    }
   }
 
   // Floating Theme Toggle Button
@@ -434,6 +446,23 @@ export default function Dashboard() {
     >
       {isDark ? '☀️' : '🌙'}
     </button>
+  )
+
+  const authModal = showAuthModal && (
+    <div className={`fixed inset-0 backdrop-blur-md flex items-center justify-center p-4 z-50 ${isDark ? 'bg-slate-950/80' : 'bg-slate-900/40'}`}>
+      <div className={`border p-6 rounded-2xl max-w-sm w-full space-y-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150 ${themeCard}`}>
+        <div className="space-y-1">
+          <h3 className={`text-base font-semibold ${isDark ? 'text-slate-100' : 'text-slate-800'}`}>MIS Authorization Profile</h3>
+          <p className={`text-xs ${themeSubtext}`}>Credentials will be cached inside localized sandbox boundaries securely.</p>
+        </div>
+        <input type="text" placeholder="Username" value={usernameInput} onChange={(e) => setUsernameInput(e.target.value)} className={`w-full focus:border-blue-500 focus:outline-none p-3 rounded-xl text-sm transition-colors border ${themeInput}`} />
+        <input type="password" placeholder="Password" value={passwordInput} onChange={(e) => setPasswordInput(e.target.value)} className={`w-full focus:border-blue-500 focus:outline-none p-3 rounded-xl text-sm transition-colors border ${themeInput}`} />
+        <div className="flex gap-2 pt-2">
+          <button onClick={() => setShowAuthModal(false)} className={`flex-1 text-sm font-medium py-2.5 rounded-xl transition-colors cursor-pointer ${isDark ? 'bg-slate-800 hover:bg-slate-750 text-slate-300' : 'bg-slate-100 hover:bg-slate-200 text-slate-600'}`}>Cancel</button>
+          <button onClick={saveCredentials} className="flex-1 bg-blue-600 hover:bg-blue-500 text-sm font-medium py-2.5 rounded-xl text-white transition-colors cursor-pointer">Save & Sync</button>
+        </div>
+      </div>
+    </div>
   )
 
   if (!appMode) {
@@ -450,9 +479,6 @@ export default function Dashboard() {
           <div className="flex flex-col gap-3 pt-2">
             <button onClick={() => setAppMode('wfo')} className={`group relative p-4 rounded-xl text-left transition-all shadow-md active:scale-[0.99] cursor-pointer border ${isDark ? 'bg-gradient-to-b from-slate-800 to-slate-850 hover:from-slate-750 hover:to-slate-800 border-slate-700/60' : 'bg-gradient-to-b from-slate-100 to-slate-200 hover:from-slate-200 hover:to-slate-250 border-slate-300/60'}`}>
               <p className={`font-semibold text-center text-sm transition-colors ${isDark ? 'group-hover:text-blue-400' : 'group-hover:text-blue-600'}`}>🏢 Regular Office Tracking (WFO)</p>
-            </button>
-            <button onClick={() => setAppMode('wfh')} className={`group relative p-4 rounded-xl text-left transition-all shadow-md active:scale-[0.99] cursor-pointer border ${isDark ? 'bg-gradient-to-b from-slate-800 to-slate-850 hover:from-slate-750 hover:to-slate-800 border-slate-700/60' : 'bg-gradient-to-b from-slate-100 to-slate-200 hover:from-slate-200 hover:to-slate-250 border-slate-300/60'}`}>
-              <p className={`font-semibold text-center text-sm transition-colors ${isDark ? 'group-hover:text-emerald-400' : 'group-hover:text-emerald-600'}`}>🏠 Hybrid Tracking (WFO + WFH)</p>
             </button>
           </div>
 
@@ -471,22 +497,7 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {showAuthModal && (
-          <div className={`fixed inset-0 backdrop-blur-md flex items-center justify-center p-4 z-50 ${isDark ? 'bg-slate-950/80' : 'bg-slate-900/40'}`}>
-            <div className={`border p-6 rounded-2xl max-w-sm w-full space-y-4 shadow-2xl animate-in fade-in zoom-in-95 duration-150 ${themeCard}`}>
-              <div className="space-y-1">
-                <h3 className={`text-base font-semibold ${isDark ? 'text-slate-100' : 'text-slate-800'}`}>MIS Authorization Profile</h3>
-                <p className={`text-xs ${themeSubtext}`}>Credentials will be cached inside localized sandbox boundaries securely.</p>
-              </div>
-              <input type="text" placeholder="Username" value={usernameInput} onChange={(e) => setUsernameInput(e.target.value)} className={`w-full focus:border-blue-500 focus:outline-none p-3 rounded-xl text-sm transition-colors border ${themeInput}`} />
-              <input type="password" placeholder="Password" value={passwordInput} onChange={(e) => setPasswordInput(e.target.value)} className={`w-full focus:border-blue-500 focus:outline-none p-3 rounded-xl text-sm transition-colors border ${themeInput}`} />
-              <div className="flex gap-2 pt-2">
-                <button onClick={() => setShowAuthModal(false)} className={`flex-1 text-sm font-medium py-2.5 rounded-xl transition-colors cursor-pointer ${isDark ? 'bg-slate-800 hover:bg-slate-750 text-slate-300' : 'bg-slate-100 hover:bg-slate-200 text-slate-600'}`}>Cancel</button>
-                <button onClick={saveCredentials} className="flex-1 bg-blue-600 hover:bg-blue-500 text-sm font-medium py-2.5 rounded-xl text-white transition-colors cursor-pointer">Save & Sync</button>
-              </div>
-            </div>
-          </div>
-        )}
+        {authModal}
         {themeToggleBtn}
       </div>
     )
@@ -512,7 +523,7 @@ export default function Dashboard() {
               >
                 ← <span className="hidden xs:inline">Change Profile</span><span className="xs:hidden">Back</span>
               </button>
-              
+
               <div className="min-w-0 flex items-center gap-2">
                 <h1 className={`text-lg sm:text-xl font-bold tracking-tight truncate ${isDark ? 'text-slate-100' : 'text-slate-800'}`}>
                   Cybage Tracker
@@ -572,7 +583,7 @@ export default function Dashboard() {
           <div className={`relative overflow-hidden p-6 rounded-2xl border ${themeCard}`}>
             <div className={`absolute top-0 right-0 -mt-4 -mr-4 w-24 h-24 rounded-full blur-xl pointer-events-none ${isDark ? 'bg-indigo-500/10' : 'bg-indigo-500/5'}`} />
             <span className={`${themeSubtext} text-[11px] font-bold tracking-widest uppercase`}>Estimated Exit Time</span>
-            <p className={`text-3xl font-black my-2 tracking-tight ${metrics.exitTime.includes('✅') ? (isDark ? 'text-emerald-400' : 'text-emerald-600') : metrics.exitTime.includes('WFH') ? (isDark ? 'text-slate-500' : 'text-slate-400') : (isDark ? 'text-indigo-400 font-mono' : 'text-indigo-600 font-mono')}`}>
+            <p className={`text-3xl font-black my-2 tracking-tight ${metrics.exitTime.includes('✅') ? (isDark ? 'text-emerald-400' : 'text-emerald-600') : (isDark ? 'text-indigo-400 font-mono' : 'text-indigo-600 font-mono')}`}>
               {metrics.exitTime}
             </p>
           </div>
@@ -672,6 +683,7 @@ export default function Dashboard() {
         </div>
 
       </div>
+      {authModal}
       {themeToggleBtn}
     </div>
   )
