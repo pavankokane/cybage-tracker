@@ -14,10 +14,11 @@
     "dev:vite": "vite",
     "build:vite": "vite build",
     "tauri": "tauri",
-    "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build",
-    "dev": "tauri dev",
-    "build": "tauri build"
+    "tauri:dev": "node scripts/tauri-run.mjs dev",
+    "tauri:build": "node scripts/tauri-run.mjs build",
+    "dev": "node scripts/tauri-run.mjs dev",
+    "build": "node scripts/tauri-run.mjs build",
+    "clean": "cd src-tauri && cargo clean"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0"

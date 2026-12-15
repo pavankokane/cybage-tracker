@@ -1,5 +1,6 @@
 node_modules
 dist
+bundles
 out
 src-tauri/target
 .DS_Store
