@@ -1,5 +1,5 @@
-out
 dist
+src-tauri/target
 pnpm-lock.yaml
 LICENSE.md
 tsconfig.json
