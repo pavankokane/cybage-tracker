@@ -54,6 +54,15 @@ pub fn run() {
     let state = Arc::new(Mutex::new(AppState::default()));
 
     tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                let menu = tauri::menu::Menu::default(app.handle())?;
+                app.set_menu(menu)?;
+            }
+            let _ = app;
+            Ok(())
+        })
         .manage(state)
         .invoke_handler(tauri::generate_handler![get_scraper_data, trigger_refresh, wipe_data])
         .run(tauri::generate_context!())

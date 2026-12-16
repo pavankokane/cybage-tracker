@@ -5,6 +5,7 @@ use chromiumoxide::Page;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -68,23 +69,113 @@ pub async fn push_log(app: &AppHandle, state: &Arc<Mutex<AppState>>, msg: impl I
     emit_update(app, state).await;
 }
 
-pub async fn is_company_network_available() -> bool {
+/// Checks if the corporate network is available (DNS lookup matching Electron,
+/// with macOS mDNSResponder and HTTP proxy fallbacks).
+pub async fn is_company_network_available() -> (bool, &'static str) {
     let host = url::Url::parse(MIS_URL)
         .ok()
         .and_then(|u| u.host_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "cybagemis.cybage.com".to_string());
 
+    // 1. Standard DNS resolution (matching Electron's dns.lookup)
     let addr = format!("{}:80", host);
     if let Ok(Ok(mut iter)) =
-        tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host(addr)).await
+        tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(addr)).await
     {
-        iter.next().is_some()
-    } else {
-        false
+        if iter.next().is_some() {
+            return (true, "DNS lookup");
+        }
+    }
+
+    // 2. macOS mDNSResponder / Directory Service lookup fallback
+    #[cfg(target_os = "macos")]
+    {
+        let cmd = tokio::process::Command::new("dscacheutil")
+            .args(["-q", "host", "-a", "name", &host])
+            .output();
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(4), cmd).await {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if stdout.contains("ip_address:") {
+                return (true, "macOS dscacheutil");
+            }
+        }
+    }
+
+    // 3. System-proxy-aware HTTP probe (handles corporate PAC / HTTP proxies)
+    let curl_cmd = tokio::process::Command::new("curl")
+        .args([
+            "-s",
+            "-I",
+            "-o",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "4",
+            MIS_URL,
+        ])
+        .output();
+    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), curl_cmd).await {
+        if out.status.success() {
+            let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !code.is_empty() && code != "000" {
+                return (true, "HTTP probe");
+            }
+        }
+    }
+
+    (false, "unreachable")
+}
+
+fn find_fallback_chrome_executable() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            let home_dir = PathBuf::from(home);
+            candidates.push(
+                home_dir.join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            );
+            candidates.push(home_dir.join("Applications/Chromium.app/Contents/MacOS/Chromium"));
+        }
+        return candidates.into_iter().find(|p| p.exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let p = PathBuf::from(base);
+                candidates.push(p.join("Google\\Chrome\\Application\\chrome.exe"));
+                candidates.push(p.join("Microsoft\\Edge\\Application\\msedge.exe"));
+                candidates.push(p.join("BraveSoftware\\Brave-Browser\\Application\\brave.exe"));
+            }
+        }
+        return candidates.into_iter().find(|p| p.exists());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let candidates = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+        ];
+        return candidates
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists());
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn launch_browser(headless: bool) -> Result<(Browser, tokio::task::JoinHandle<()>), String> {
     let unique_id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -92,42 +183,58 @@ async fn launch_browser(headless: bool) -> Result<(Browser, tokio::task::JoinHan
         .unwrap_or(0);
     let user_data_dir = std::env::temp_dir().join(format!("cybage-tracker-chrome-{}", unique_id));
 
-    let mut builder = BrowserConfig::builder()
-        .user_data_dir(user_data_dir)
-        .window_size(1920, 1080)
-        .viewport(Some(Viewport {
-            width: 1920,
-            height: 1080,
-            device_scale_factor: None,
-            emulating_mobile: false,
-            is_landscape: true,
-            has_touch: false,
-        }))
-        .arg("--no-sandbox")
-        .arg("--disable-setuid-sandbox")
-        .arg("--disable-blink-features=AutomationControlled")
-        .arg("--disable-gpu")
-        .arg("--disable-dev-shm-usage")
-        .arg("--disable-background-networking")
-        .arg("--disable-default-apps")
-        .arg("--disable-sync")
-        .arg("--disable-extensions")
-        .arg("--mute-audio")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-popup-blocking")
-        .arg("--disable-background-timer-throttling")
-        .arg("--disable-renderer-backgrounding");
+    let make_builder = |custom_exe: Option<PathBuf>| {
+        let mut builder = BrowserConfig::builder()
+            .user_data_dir(&user_data_dir)
+            .window_size(1920, 1080)
+            .viewport(Some(Viewport {
+                width: 1920,
+                height: 1080,
+                device_scale_factor: None,
+                emulating_mobile: false,
+                is_landscape: true,
+                has_touch: false,
+            }))
+            .no_sandbox()
+            .disable_https_first()
+            .request_timeout(Duration::from_secs(45))
+            .arg("--disable-blink-features=AutomationControlled")
+            .arg("--mute-audio")
+            .arg("--no-default-browser-check");
 
-    if headless {
-        builder = builder.new_headless_mode();
-    } else {
-        builder = builder.with_head();
-    }
+        #[cfg(not(target_os = "macos"))]
+        {
+            builder = builder.arg("--disable-gpu");
+        }
 
-    let config = builder
-        .build()
-        .map_err(|e| format!("Failed to build browser config: {}", e))?;
+        if let Some(exe) = custom_exe {
+            builder = builder.chrome_executable(exe);
+        }
+
+        if headless {
+            builder = builder.new_headless_mode();
+        } else {
+            builder = builder.with_head();
+        }
+
+        builder
+    };
+
+    let config = match make_builder(None).build() {
+        Ok(cfg) => cfg,
+        Err(first_err) => {
+            if let Some(fallback_exe) = find_fallback_chrome_executable() {
+                make_builder(Some(fallback_exe))
+                    .build()
+                    .map_err(|e| format!("Failed to build browser config: {}", e))?
+            } else {
+                return Err(format!(
+                    "Failed to locate Chrome/Chromium ({}). Please install Google Chrome.",
+                    first_err
+                ));
+            }
+        }
+    };
 
     let (browser, mut handler) = Browser::launch(config)
         .await
@@ -140,7 +247,6 @@ async fn launch_browser(headless: bool) -> Result<(Browser, tokio::task::JoinHan
     Ok((browser, handle))
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn wait_for_selector(page: &Page, selector: &str, timeout_ms: u64) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
@@ -167,13 +273,14 @@ async fn wait_for_selector(page: &Page, selector: &str, timeout_ms: u64) -> Resu
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn eval_in_target(page: &Page, is_iframe: bool, script: &str) -> Result<Value, String> {
     let wrapped = if is_iframe {
         format!(
             r#"(() => {{
                 const iframe = document.querySelector("iframe[name='RPTN_Reportpage']");
-                const doc = iframe ? (iframe.contentDocument || iframe.contentWindow.document) : document;
+                if (!iframe) return null;
+                const doc = iframe.contentDocument || (iframe.contentWindow && iframe.contentWindow.document);
+                if (!doc) return null;
                 return (function(document) {{ {} }})(doc);
             }})()"#,
             script
@@ -188,7 +295,6 @@ async fn eval_in_target(page: &Page, is_iframe: bool, script: &str) -> Result<Va
         .map_err(|e| format!("JS evaluation error: {}", e))
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn wait_for_target_selector(
     page: &Page,
     is_iframe: bool,
@@ -268,26 +374,26 @@ pub async fn run_scraper_logic(
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn run_scraper_inner(
     app: &AppHandle,
     state: &Arc<Mutex<AppState>>,
     credentials: &Credentials,
 ) -> Result<(), String> {
     push_log(app, state, "🔍 Analyzing network environment...").await;
-    let is_on_network = is_company_network_available().await;
+    let (is_on_network, detect_method) = is_company_network_available().await;
     let needs_vpn = !is_on_network;
 
     push_log(
         app,
         state,
         format!(
-            "📡 Network Status: {}",
+            "📡 Network Status: {} ({})",
             if is_on_network {
                 "Company Network (Direct)"
             } else {
                 "External Network (Requires VPN)"
-            }
+            },
+            detect_method
         ),
     )
     .await;
@@ -303,6 +409,31 @@ async fn run_scraper_inner(
 
     let (mut browser, mut handler_task) = launch_browser(is_on_network).await?;
 
+    let res = run_scraper_with_browser(
+        app,
+        state,
+        &mut browser,
+        &mut handler_task,
+        needs_vpn,
+        credentials,
+    )
+    .await;
+
+    let _ = browser.close().await;
+    let _ = browser.wait().await;
+    handler_task.abort();
+
+    res
+}
+
+async fn run_scraper_with_browser(
+    app: &AppHandle,
+    state: &Arc<Mutex<AppState>>,
+    browser: &mut Browser,
+    handler_task: &mut tokio::task::JoinHandle<()>,
+    needs_vpn: bool,
+    credentials: &Credentials,
+) -> Result<(), String> {
     let username = credentials.username.clone().unwrap_or_default();
     let password = credentials.password.clone().unwrap_or_default();
 
@@ -318,9 +449,7 @@ async fn run_scraper_inner(
 
         wait_for_selector(&page, "#userName", 20_000)
             .await
-            .map_err(|e| {
-                format!("VPN Portal unreachable ({})", e)
-            })?;
+            .map_err(|e| format!("VPN Portal unreachable ({})", e))?;
 
         push_log(app, state, "🔐 Entering credentials automatically...").await;
         if let Ok(el) = page.find_element("#userName").await {
@@ -365,8 +494,6 @@ async fn run_scraper_inner(
         }
 
         if !two_factor_passed {
-            let _ = browser.close().await;
-            handler_task.abort();
             return Err(
                 "2FA timed out. Please run the sync again and complete 2FA within 5 minutes."
                     .to_string(),
@@ -380,7 +507,10 @@ async fn run_scraper_inner(
         push_log(
             app,
             state,
-            format!("👻 Transitioning to stealth (headless) mode ({} cookies)...", cookie_count),
+            format!(
+                "👻 Transitioning to stealth (headless) mode ({} cookies)...",
+                cookie_count
+            ),
         )
         .await;
         let _ = browser.close().await;
@@ -389,8 +519,8 @@ async fn run_scraper_inner(
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         let (new_browser, new_handler) = launch_browser(true).await?;
-        browser = new_browser;
-        handler_task = new_handler;
+        *browser = new_browser;
+        *handler_task = new_handler;
 
         let cookie_params: Vec<CookieParam> = cookies
             .into_iter()
@@ -424,12 +554,12 @@ async fn run_scraper_inner(
             .new_page("about:blank")
             .await
             .map_err(|e| format!("Failed to open new page: {}", e))?;
-        let _ = page
-            .authenticate(chromiumoxide::auth::Credentials {
-                username: username.clone(),
-                password: password.clone(),
-            })
-            .await;
+        page.authenticate(chromiumoxide::auth::Credentials {
+            username: username.clone(),
+            password: password.clone(),
+        })
+        .await
+        .map_err(|e| format!("Failed to configure page authentication: {}", e))?;
 
         push_log(app, state, "🌐 Connecting directly to target MIS framework servers...").await;
         page.goto(MIS_URL)
@@ -437,26 +567,38 @@ async fn run_scraper_inner(
             .map_err(|e| format!("Failed to load MIS URL: {}", e))?;
 
         push_log(app, state, "1. Evaluating localized portal page layouts...").await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let _ = eval_in_target(
-            &page,
-            false,
-            r#"
-            const links = Array.from(document.querySelectorAll('a'));
-            const rb = links.find(a => a.textContent && a.textContent.trim() === 'Report Builder');
-            if (rb) rb.click();
-            "#,
-        )
-        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut clicked_rb = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Value::Bool(true)) = eval_in_target(
+                &page,
+                false,
+                r#"
+                const links = Array.from(document.querySelectorAll('a'));
+                const rb = links.find(a => a.textContent && a.textContent.trim() === 'Report Builder');
+                if (rb) { rb.click(); return true; }
+                return false;
+                "#,
+            )
+            .await
+            {
+                clicked_rb = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if !clicked_rb {
+            return Err("Could not find 'Report Builder' link on MIS portal.".to_string());
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
 
         push_log(app, state, "3. Accessing navigation components inside Frame...").await;
-        wait_for_selector(&page, "iframe[name='RPTN_Reportpage']", 15_000).await?;
+        wait_for_selector(&page, "iframe[name='RPTN_Reportpage']", 20_000).await?;
         use_iframe = true;
     }
 
     // Expand tree and click Attendance Log
-    wait_for_target_selector(&page, use_iframe, "#TempleteTreeViewn3", 30_000).await?;
+    wait_for_target_selector(&page, use_iframe, "#TempleteTreeViewn3", 45_000).await?;
     let _ = eval_in_target(
         &page,
         use_iframe,
@@ -465,7 +607,7 @@ async fn run_scraper_inner(
     .await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    wait_for_target_selector(&page, use_iframe, "#TempleteTreeViewt4", 10_000).await?;
+    wait_for_target_selector(&page, use_iframe, "#TempleteTreeViewt4", 15_000).await?;
     let _ = eval_in_target(
         &page,
         use_iframe,
@@ -500,6 +642,7 @@ async fn run_scraper_inner(
         if (toEl) {{
             toEl.value = {};
             toEl.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            toEl.blur();
         }}
         "#,
         serde_json::to_string(&first_date).unwrap(),
@@ -509,7 +652,7 @@ async fn run_scraper_inner(
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
     push_log(app, state, "6. Deploying document structure generators...").await;
-    wait_for_target_selector(&page, use_iframe, "input[title='Generate Report']", 10_000).await?;
+    wait_for_target_selector(&page, use_iframe, "input[title='Generate Report']", 15_000).await?;
     let _ = eval_in_target(
         &page,
         use_iframe,
@@ -520,6 +663,13 @@ async fn run_scraper_inner(
     push_log(app, state, "7. Building records table grid layout rows...").await;
     wait_for_target_selector(&page, use_iframe, "td[id$='ReportCell']", 60_000).await?;
     tokio::time::sleep(Duration::from_secs(5)).await;
+    let _ = eval_in_target(
+        &page,
+        use_iframe,
+        "window.scrollTo(0, document.body.scrollHeight);",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
 
     push_log(app, state, "8. Formatting text rows into structured JSON segments...").await;
     let parsed_attendance = eval_in_target(
@@ -579,7 +729,29 @@ async fn run_scraper_inner(
 
             for (val, name) in [("0", "Yesterday"), ("1", "Today")] {
                 push_log(app, state, format!("--> Selecting '{}' from dropdown...", name)).await;
-                if wait_for_target_selector(&page, use_iframe, "select[title='Day']", 15_000).await.is_ok() {
+                if wait_for_target_selector(&page, use_iframe, "select[title='Day']", 15_000)
+                    .await
+                    .is_err()
+                {
+                    push_log(
+                        app,
+                        state,
+                        format!("   🔄 Recovering broken frame state for {}...", name),
+                    )
+                    .await;
+                    let _ = eval_in_target(
+                        &page,
+                        use_iframe,
+                        "document.querySelector('#TempleteTreeViewt7')?.click();",
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+
+                if wait_for_target_selector(&page, use_iframe, "select[title='Day']", 15_000)
+                    .await
+                    .is_ok()
+                {
                     let select_js = format!(
                         r#"
                         const dropdown = document.querySelector("select[title='Day']");
@@ -599,7 +771,8 @@ async fn run_scraper_inner(
                         "document.querySelector(\"input[title='Generate Report']\")?.click();",
                     )
                     .await;
-                    push_log(app, state, format!("   ⏳ Waiting for {} portal to respond...", name)).await;
+                    push_log(app, state, format!("   ⏳ Waiting for {} portal to respond...", name))
+                        .await;
                     tokio::time::sleep(Duration::from_secs(5)).await;
 
                     let no_data = eval_in_target(
@@ -663,7 +836,12 @@ async fn run_scraper_inner(
                     }
 
                     if val != "1" {
-                        let _ = eval_in_target(&page, use_iframe, "document.querySelector('#BackImage')?.click();").await;
+                        let _ = eval_in_target(
+                            &page,
+                            use_iframe,
+                            "document.querySelector('#BackImage')?.click();",
+                        )
+                        .await;
                         tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                 }
@@ -676,8 +854,16 @@ async fn run_scraper_inner(
         guard.payload.timetable_rows = all_swipe_data;
     }
 
-    let _ = browser.close().await;
-    handler_task.abort();
-
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_company_network_available;
+
+    #[tokio::test]
+    async fn external_network_returns_false() {
+        let (available, reason) = is_company_network_available().await;
+        assert!(!available, "Expected external network, got available ({})", reason);
+    }
 }
