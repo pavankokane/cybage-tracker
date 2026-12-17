@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event'
 export default function Dashboard() {
   const [appMode, setAppMode] = useState(null)
   const [scraperState, setScraperState] = useState({ status: 'idle', logs: [] })
+  const [widgetOpen, setWidgetOpen] = useState(false)
 
   // 📜 AUTO-SCROLL REF
   const scrollContainerRef = useRef(null)
@@ -33,6 +34,9 @@ export default function Dashboard() {
   // Cache settings locally when updated
   useEffect(() => {
     localStorage.setItem('theme', isDark ? 'dark' : 'light')
+    const bg = isDark ? '#020617' : '#f8fafc'
+    document.documentElement.style.backgroundColor = bg
+    document.body.style.backgroundColor = bg
   }, [isDark])
 
   // Dynamic conditional class blocks for global context rules
@@ -357,8 +361,24 @@ export default function Dashboard() {
   }, [timetableData])
 
   useEffect(() => {
+    invoke('update_tray_title', { title: metrics.today }).catch(() => {})
+  }, [metrics.today])
+
+  useEffect(() => {
     let unlisten = null
+    let unlistenWidget = null
     let cancelled = false
+
+    invoke('is_widget_open').then((open) => {
+      if (!cancelled) setWidgetOpen(Boolean(open))
+    })
+
+    listen('widget-visibility-changed', (event) => {
+      if (!cancelled) setWidgetOpen(Boolean(event.payload))
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlistenWidget = fn
+    })
 
     function handleSyncUpdate(data) {
       if (!data) return
@@ -392,6 +412,7 @@ export default function Dashboard() {
     return () => {
       cancelled = true
       if (unlisten) unlisten()
+      if (unlistenWidget) unlistenWidget()
     }
   }, [])
 
@@ -480,6 +501,30 @@ export default function Dashboard() {
             <button onClick={() => setAppMode('wfo')} className={`group relative p-4 rounded-xl text-left transition-all shadow-md active:scale-[0.99] cursor-pointer border ${isDark ? 'bg-gradient-to-b from-slate-800 to-slate-850 hover:from-slate-750 hover:to-slate-800 border-slate-700/60' : 'bg-gradient-to-b from-slate-100 to-slate-200 hover:from-slate-200 hover:to-slate-250 border-slate-300/60'}`}>
               <p className={`font-semibold text-center text-sm transition-colors ${isDark ? 'group-hover:text-blue-400' : 'group-hover:text-blue-600'}`}>🏢 Regular Office Tracking (WFO)</p>
             </button>
+            <button
+              onClick={() => invoke('toggle_widget')}
+              className={`group relative p-4 rounded-xl text-left transition-all shadow-md active:scale-[0.99] cursor-pointer border ${
+                widgetOpen
+                  ? isDark
+                    ? 'bg-emerald-950/30 hover:bg-emerald-950/50 border-emerald-800/70'
+                    : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300'
+                  : isDark
+                    ? 'bg-slate-950 hover:bg-slate-900 border-slate-800/80'
+                    : 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-white'
+              }`}
+            >
+              <p
+                className={`font-semibold text-center text-sm transition-colors ${
+                  widgetOpen
+                    ? isDark
+                      ? 'text-emerald-400'
+                      : 'text-emerald-700'
+                    : 'group-hover:text-emerald-400'
+                }`}
+              >
+                {widgetOpen ? '📌 Hide Desktop Widget' : '🖥️ Launch Desktop Widget'}
+              </p>
+            </button>
           </div>
 
           <div className={`pt-5 border-t text-left space-y-3 ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
@@ -536,6 +581,21 @@ export default function Dashboard() {
 
             {/* RIGHT OPERATIONAL ACTION CTA's */}
             <div className="flex items-center gap-2 w-full sm:w-auto justify-end sm:justify-start">
+              <button
+                onClick={() => invoke('toggle_widget')}
+                className={`text-[11px] font-semibold px-3 py-2 sm:py-1.5 rounded-xl sm:rounded-lg transition-all active:scale-[0.98] cursor-pointer border text-center whitespace-nowrap ${
+                  widgetOpen
+                    ? isDark
+                      ? 'bg-emerald-950/40 hover:bg-emerald-950/60 border-emerald-800/70 text-emerald-400'
+                      : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-300 text-emerald-700'
+                    : isDark
+                      ? 'bg-slate-800 hover:bg-slate-750 border-slate-700/60 text-slate-300'
+                      : 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700'
+                }`}
+              >
+                {widgetOpen ? '📌 Hide Widget' : '🪟 Widget'}
+              </button>
+
               {savedUser && (
                 <button 
                   onClick={clearCredentials} 

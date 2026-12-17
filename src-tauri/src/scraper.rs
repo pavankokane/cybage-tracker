@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 
 pub const MIS_URL: &str = "http://cybagemis.cybage.com/Framework/Iframe.aspx";
+pub const MIS_HTTPS_URL: &str = "https://cybagemis.cybage.com/Framework/Iframe.aspx";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Credentials {
@@ -46,10 +47,21 @@ pub struct ScraperResponse {
     pub payload: ScrapedData,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AppState {
     pub scraper: ScraperStatus,
     pub payload: ScrapedData,
+    pub widget_pinned: bool,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            scraper: ScraperStatus::default(),
+            payload: ScrapedData::default(),
+            widget_pinned: true,
+        }
+    }
 }
 
 async fn emit_update(app: &AppHandle, state: &Arc<Mutex<AppState>>) {
@@ -70,20 +82,21 @@ pub async fn push_log(app: &AppHandle, state: &Arc<Mutex<AppState>>, msg: impl I
 }
 
 /// Checks if the corporate network is available (DNS lookup matching Electron,
-/// with macOS mDNSResponder and HTTP proxy fallbacks).
+/// trying port 80 (HTTP) first then port 443 (HTTPS), with macOS mDNSResponder
+/// and HTTP/HTTPS proxy fallbacks).
 pub async fn is_company_network_available() -> (bool, &'static str) {
     let host = url::Url::parse(MIS_URL)
         .ok()
         .and_then(|u| u.host_str().map(|s| s.to_string()))
         .unwrap_or_else(|| "cybagemis.cybage.com".to_string());
 
-    // 1. Standard DNS resolution (matching Electron's dns.lookup)
-    let addr = format!("{}:80", host);
+    // 1. Standard DNS resolution (matching Electron's dns.lookup) on :443
+    let addr = format!("{}:443", host);
     if let Ok(Ok(mut iter)) =
         tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(addr)).await
     {
         if iter.next().is_some() {
-            return (true, "DNS lookup");
+            return (true, "DNS lookup (:443)");
         }
     }
 
@@ -101,25 +114,31 @@ pub async fn is_company_network_available() -> (bool, &'static str) {
         }
     }
 
-    // 3. System-proxy-aware HTTP probe (handles corporate PAC / HTTP proxies)
-    let curl_cmd = tokio::process::Command::new("curl")
-        .args([
-            "-s",
-            "-I",
-            "-o",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-            "-w",
-            "%{http_code}",
-            "--max-time",
-            "4",
-            MIS_URL,
-        ])
-        .output();
-    if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), curl_cmd).await {
-        if out.status.success() {
-            let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !code.is_empty() && code != "000" {
-                return (true, "HTTP probe");
+    // 3. System-proxy-aware HTTP/HTTPS probe: try HTTP first, then HTTPS
+    for (probe_url, label) in [
+        (MIS_URL, "HTTP probe"),
+        (MIS_HTTPS_URL, "HTTPS probe"),
+    ] {
+        let curl_cmd = tokio::process::Command::new("curl")
+            .args([
+                "-s",
+                "-I",
+                "-k",
+                "-o",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+                "-w",
+                "%{http_code}",
+                "--max-time",
+                "4",
+                probe_url,
+            ])
+            .output();
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(5), curl_cmd).await {
+            if out.status.success() {
+                let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !code.is_empty() && code != "000" {
+                    return (true, label);
+                }
             }
         }
     }
@@ -562,30 +581,53 @@ async fn run_scraper_with_browser(
         .map_err(|e| format!("Failed to configure page authentication: {}", e))?;
 
         push_log(app, state, "🌐 Connecting directly to target MIS framework servers...").await;
-        page.goto(MIS_URL)
-            .await
-            .map_err(|e| format!("Failed to load MIS URL: {}", e))?;
+        if let Err(http_err) = page.goto(MIS_URL).await {
+            push_log(
+                app,
+                state,
+                format!("⚠️ HTTP MIS URL failed ({}). Trying HTTPS...", http_err),
+            )
+            .await;
+            page.goto(MIS_HTTPS_URL)
+                .await
+                .map_err(|e| format!("Failed to load MIS URL (HTTP & HTTPS): {}", e))?;
+        }
 
         push_log(app, state, "1. Evaluating localized portal page layouts...").await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        let mut clicked_rb = false;
-        while tokio::time::Instant::now() < deadline {
-            if let Ok(Value::Bool(true)) = eval_in_target(
-                &page,
-                false,
-                r#"
-                const links = Array.from(document.querySelectorAll('a'));
-                const rb = links.find(a => a.textContent && a.textContent.trim() === 'Report Builder');
-                if (rb) { rb.click(); return true; }
-                return false;
-                "#,
-            )
-            .await
-            {
-                clicked_rb = true;
-                break;
+        let find_and_click_rb = || async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Value::Bool(true)) = eval_in_target(
+                    &page,
+                    false,
+                    r#"
+                    const links = Array.from(document.querySelectorAll('a'));
+                    const rb = links.find(a => a.textContent && a.textContent.trim() === 'Report Builder');
+                    if (rb) { rb.click(); return true; }
+                    return false;
+                    "#,
+                )
+                .await
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            false
+        };
+
+        let mut clicked_rb = find_and_click_rb().await;
+        if !clicked_rb {
+            push_log(
+                app,
+                state,
+                "⚠️ Report Builder not found on HTTP page. Retrying with HTTPS...",
+            )
+            .await;
+            page.goto(MIS_HTTPS_URL)
+                .await
+                .map_err(|e| format!("Failed to load HTTPS MIS URL: {}", e))?;
+            clicked_rb = find_and_click_rb().await;
         }
         if !clicked_rb {
             return Err("Could not find 'Report Builder' link on MIS portal.".to_string());

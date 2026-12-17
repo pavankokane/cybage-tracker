@@ -8,9 +8,11 @@
 
 /* Global theme parameter overwrites (Pure White Base UI) */
 @layer base {
+  html,
   body {
-    background-color: #ffffff !important;
-    color: #1e293b !important;
+    overscroll-behavior: none;
+    background-color: #020617;
+    color: #1e293b;
     /* Apply the font family and optimize rendering for desktop apps */
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
